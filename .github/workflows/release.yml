@@ -1,0 +1,107 @@
+name: OpenWrt ARM64 release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: development-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build both OpenWrt APKs and check their hashes
+        shell: bash
+        run: |
+          export OPENWRT_BUILD_WORKSPACE="$RUNNER_TEMP/openwrt-build"
+          mkdir -p "$OPENWRT_BUILD_WORKSPACE" "$RUNNER_TEMP/release-inputs"
+          for profile in 6.18 7.2; do
+            if ! python3 tools/build.py --apk --mu300-module-profile "$profile"; then
+              tail -n 100 "$(find out/build-logs -name command.log -print | sort | tail -n 1)"
+              exit 1
+            fi
+            build_dir=$(jq -er '.output' out/build-state/latest.json)
+            (cd "$build_dir" && sha256sum --check SHA256SUMS)
+            cp "$build_dir"/*.apk "$build_dir"/*.tar.gz "$RUNNER_TEMP/release-inputs/"
+          done
+
+      - name: Update rolling OpenWrt release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=continuous
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "A newer main commit is available. Skipping this release."
+            exit 0
+          fi
+
+          build_id="${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          shopt -s nullglob
+          apk_inputs=("$RUNNER_TEMP"/release-inputs/mifi-sip-openwrt-*.apk)
+          archive_inputs=("$RUNNER_TEMP"/release-inputs/mifi-sip-openwrt-*.tar.gz)
+          [[ ${#apk_inputs[@]} -eq 2 && ${#archive_inputs[@]} -eq 2 ]]
+          assets=()
+          asset_names=()
+          for file in "${apk_inputs[@]}" "${archive_inputs[@]}"; do
+            name=${file##*/}
+            case "$name" in
+              *.apk) asset="${name%.apk}-$build_id.apk" ;;
+              *.tar.gz) asset="${name%.tar.gz}-$build_id.tar.gz" ;;
+            esac
+            cp "$file" "$RUNNER_TEMP/$asset"
+            assets+=("$RUNNER_TEMP/$asset")
+            asset_names+=("$asset")
+          done
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            printf 'Corresponding gateway source: [%s](https://github.com/%s/tree/%s)\n\n' "$GITHUB_SHA" "$GH_REPO" "$GITHUB_SHA"
+            printf 'Module sources, build inputs and licenses: [audio assets](https://github.com/kanoqwq/mifi-sip-audio-assets/releases/tag/audio-r26).\n\n'
+            printf 'MU300 users: run `uname -r` and choose the APK matching the firmware kernel ABI.\n\n'
+            printf -- '- `mu300-6.18.54` for the supported 6.18.54 build.\n- `mu300-7.2.8` for the supported 7.2.8 build.\n\n'
+            printf 'Both APKs include the Pro audio bundle and the MU300 DSP. Offline checks passed.\n\n'
+            printf 'SHA-256:\n\n```\n'
+            (cd "$RUNNER_TEMP" && sha256sum "${asset_names[@]}")
+            printf '```\n'
+          } > "$notes"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}"
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
+              --title "OpenWrt ARM64 build" --latest --notes-file "$notes"
+          fi
+
+          gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
+            -f sha="$GITHUB_SHA" -F force=true --silent
+          gh release edit "$tag" --title "OpenWrt ARM64 build" --prerelease=false --latest --notes-file "$notes"
+
+          # Keep the previous download until the replacement is published.
+          old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          while IFS= read -r old_asset; do
+            if [[ " ${asset_names[*]} " == *" $old_asset "* ]]; then
+              continue
+            fi
+            if [[ "$old_asset" =~ ^(e5-sip-gateway|mifi-sip-openwrt)-(mu300-[0-9.]+-)?aarch64-[0-9a-f]{12}-[0-9]+-[0-9]+\.tar\.gz$ ||
+                  "$old_asset" =~ ^(e5-sip-gateway|mifi-sip-openwrt)-[0-9][A-Za-z0-9.-]*-[0-9a-f]{12}-[0-9]+-[0-9]+\.apk$ ]]; then
+              gh release delete-asset "$tag" "$old_asset" --yes
+            fi
+          done <<< "$old_assets"
