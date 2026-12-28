@@ -70,7 +70,7 @@ func (b Backend) Dial(ctx context.Context, number string, sim int) (string, erro
 	if !numberPattern.MatchString(number) || sim < 0 || sim > 1 {
 		return "", errors.New("invalid_call_target")
 	}
-	if err := b.Recover(ctx); err != nil {
+	if err := b.recoverCall(ctx, true); err != nil {
 		return "", err
 	}
 	s, err := b.Snapshot()
@@ -81,6 +81,9 @@ func (b Backend) Dial(ctx context.Context, number string, sim int) (string, erro
 		if c.State != "terminated" {
 			return "", errors.New("cellular_call_busy")
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	raw, err := b.command(ctx, "-m", "any", "--timeout=5", "--voice-create-call="+fmt.Sprintf("number=%s,sim-slot=%d", number, sim+1))
 	if err != nil {

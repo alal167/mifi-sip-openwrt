@@ -6,8 +6,89 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestRedialWhileOwnedOutgoingStateIsUnknown(t *testing.T) {
+	for _, scenario := range []string{"released", "terminated", "timeout", "cancel", "active", "incoming", "other-slot", "same-timestamp", "unavailable", "owner-changed", "journal-replaced", "startup"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				owner := "fixture"
+				journal := &CallJournal{Path: filepath.Join(t.TempDir(), "owned.json"), Identity: func(context.Context) (string, error) { return owner, nil }}
+				if err := journal.Claim(ctx, "42", "12345", 1); err != nil {
+					t.Fatal(err)
+				}
+				var commands []string
+				backend := Backend{Journal: journal, StatusPath: fixture(t), Run: func(_ context.Context, args ...string) ([]byte, error) {
+					commands = append(commands, args[len(args)-1])
+					return []byte("/org/freedesktop/ModemManager1/Call/43"), nil
+				}}
+				slot := 1
+				call := Call{ID: "42", Number: "12345", Direction: "outgoing", State: "unknown", Card: &slot}
+				initial := float64(time.Now().Unix())
+				publish := func(snapshot Snapshot) {
+					raw, err := json.Marshal(snapshot)
+					if err != nil || os.WriteFile(backend.StatusPath, raw, 0600) != nil {
+						t.Fatal("fixture write failed")
+					}
+				}
+				publish(Snapshot{ObserverReady: true, Available: true, Updated: initial, Calls: []Call{call}})
+				if scenario == "startup" {
+					if backend.Recover(ctx) == nil || len(commands) != 0 {
+						t.Fatal("startup acted on an unknown call")
+					}
+					return
+				}
+				result := make(chan error, 1)
+				go func() {
+					_, err := backend.Dial(ctx, "54321", 0)
+					result <- err
+				}()
+				synctest.Wait()
+				if len(commands) != 0 || len(result) != 0 {
+					t.Fatal("did not wait for release")
+				}
+				next := Snapshot{ObserverReady: true, Available: true, Updated: initial + 0.1}
+				switch scenario {
+				case "cancel":
+					cancel()
+				case "timeout":
+					next.Calls = []Call{call}
+				case "terminated", "active":
+					call.State = scenario
+					next.Calls = []Call{call}
+				case "incoming":
+					next.Calls = []Call{{ID: "44", Direction: "incoming", State: "ringing-in"}}
+				case "other-slot":
+					slot = 0
+					next.Calls = []Call{call}
+				case "same-timestamp":
+					next.Updated = initial
+				case "unavailable":
+					next.Available = false
+				case "owner-changed":
+					owner = "replacement"
+				case "journal-replaced":
+					if err := journal.Claim(ctx, "42", "55555", 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				publish(next)
+				err := <-result
+				if scenario == "released" || scenario == "terminated" {
+					if err != nil || len(commands) != 2 || commands[0] != "--voice-create-call=number=54321,sim-slot=1" || commands[1] != "--start" {
+						t.Fatal(err, commands)
+					}
+				} else if _, statErr := os.Stat(journal.Path); err == nil || len(commands) != 0 || statErr != nil {
+					t.Fatal("unexpected modem command or lost journal", err, commands, statErr)
+				}
+			})
+		})
+	}
+}
 
 func TestCallRecoveryChecksOwnerSIMNumberAndExactID(t *testing.T) {
 	for _, test := range []struct {

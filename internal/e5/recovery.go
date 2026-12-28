@@ -119,6 +119,10 @@ func (j *CallJournal) Clear(id string) error {
 // Recovery never adopts an arbitrary active call. The boot, D-Bus instance,
 // modem owner, exact call ID, SIM and number digest must all still match.
 func (b Backend) Recover(ctx context.Context) error {
+	return b.recoverCall(ctx, false)
+}
+
+func (b Backend) recoverCall(ctx context.Context, redial bool) error {
 	j := b.Journal
 	if j == nil {
 		return nil
@@ -152,7 +156,68 @@ func (b Backend) Recover(ctx context.Context) error {
 		if call.Card == nil || *call.Card != old.SIM || numberHash(call.Number) != old.NumberHash {
 			return errors.New("owned_call_identity_mismatch")
 		}
+		if call.State == "unknown" && call.Direction == "outgoing" {
+			if !redial || len(snapshot.Calls) != 1 || snapshot.AudioActive {
+				return errors.New("previous_gateway_call_pending")
+			}
+			return b.waitForRelease(ctx, old, snapshot.Updated)
+		}
 		return b.Action(ctx, old.ID, "hangup")
 	}
 	return j.Clear(old.ID)
+}
+
+func (b Backend) waitForRelease(ctx context.Context, old ownedCall, updated float64) error {
+	pending := errors.New("previous_gateway_call_pending")
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return pending
+		case <-ticker.C:
+		}
+		status, err := b.Snapshot()
+		if err != nil || !status.Available || status.AudioActive || len(status.Calls) > 1 {
+			return pending
+		}
+		if len(status.Calls) == 1 {
+			call := status.Calls[0]
+			if call.ID != old.ID || call.Direction != "outgoing" || call.Card == nil ||
+				*call.Card != old.SIM || numberHash(call.Number) != old.NumberHash {
+				return pending
+			}
+			if call.State == "unknown" {
+				updated = max(updated, status.Updated)
+				continue
+			}
+			if call.State != "terminated" {
+				return pending
+			}
+		}
+		if status.Updated > updated {
+			break
+		}
+	}
+	journal := b.Journal
+	owner, err := journal.identity(wait)
+	if err != nil || owner != old.Owner || wait.Err() != nil {
+		return pending
+	}
+	journal.mu.Lock()
+	defer journal.mu.Unlock()
+	var current ownedCall
+	raw, err := os.ReadFile(journal.Path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || json.Unmarshal(raw, &current) != nil || current != old {
+		return pending
+	}
+	return os.Remove(journal.Path)
 }
