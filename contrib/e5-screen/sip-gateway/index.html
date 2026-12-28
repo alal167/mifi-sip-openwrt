@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SIP 蜂窝网关</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;background:#0b1420;color:#e6f2ff;font:14px/1.4 sans-serif;text-align:center}
+main{min-height:100vh;display:flex;flex-direction:column;justify-content:center;padding:8px 12px;gap:8px}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:6px}
+header{color:#92e5cf} b{font-size:17px;color:white}
+button{border:0;border-radius:10px;background:#25394e;color:inherit;font:inherit;min-height:42px;flex:1;padding:6px}
+button:disabled{opacity:.45} #done,#yes{background:#84edd1;color:#072b28}
+section{background:#132436;border-radius:12px;padding:10px;line-height:1.8}
+small{color:#ffdc9b;min-height:18px}
+img{margin:auto;width:min(90vw,calc(100vh - 110px));image-rendering:pixelated}
+</style>
+<main id="home">
+  <header><b>SIP 蜂窝网关</b><span id="state">读取中</span></header>
+  <section id="details">正在读取通话状态</section>
+  <nav>
+    <button id="zero" disabled>Slot 0<br>绑定</button>
+    <button id="one" disabled>Slot 1<br>绑定</button>
+    <button id="dual" disabled>双槽绑定<br>默认 0</button>
+  </nav>
+  <nav><button id="restart" disabled>重启网关</button></nav>
+  <small id="note" role="status"></small>
+</main>
+<main id="confirm" hidden>
+  <b id="question"></b><section id="warning"></section>
+  <nav><button id="cancel">取消</button><button id="yes">确认</button></nav>
+</main>
+<main id="pair" hidden>
+  <header><b>Linphone 扫码</b><span id="time"></span></header>
+  <img id="qr" alt="临时配置码">
+  <nav><button id="done">完成并撤码</button></nav>
+</main>
+<script src="/sdk/e5.js"></script>
+<script src="screen.js"></script>
+</html>
