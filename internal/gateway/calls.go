@@ -30,6 +30,7 @@ type dialog struct {
 	id, cellID, endpoint, transport, username           string
 	sim                                                 int
 	incoming, active, starting, answered, acked, closed bool
+	rejected                                            bool
 	seenCell                                            bool
 	cellActive, earlyMedia, mediaStarted                bool
 	event                                               int
@@ -324,7 +325,19 @@ func (s *Server) endLocked(d *dialog, hangup bool) {
 		if d.local != nil {
 			d.local.Close()
 		}
-		if hangup && id != "" {
+		if d.rejected && id != "" {
+			if backend, ok := s.Calls.(interface {
+				RejectIncoming(context.Context, string, int) error
+			}); ok {
+				ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+				defer cancel()
+				if err := backend.RejectIncoming(ctx, id, d.sim); err != nil {
+					log.Print("incoming_reject_failed")
+				}
+			} else {
+				s.hangup(id)
+			}
+		} else if hangup && id != "" {
 			s.hangup(id)
 		} else if id != "" {
 			if owner, ok := s.Calls.(interface{ Release(string) error }); ok {
@@ -600,6 +613,18 @@ func (s *Server) ObserveCalls(snapshot e5.Snapshot) {
 	if s.closed || !snapshot.ObserverReady {
 		return
 	}
+	for id, slot := range s.declinedIncoming {
+		present := false
+		for _, call := range snapshot.Calls {
+			if call.ID == id && call.State != "terminated" && (call.Card == nil || *call.Card == slot) {
+				present = true
+				break
+			}
+		}
+		if !present {
+			delete(s.declinedIncoming, id)
+		}
+	}
 	if s.Phonebook != nil {
 		s.historyResult(s.Phonebook.Observe(snapshot))
 	}
@@ -666,27 +691,93 @@ func (s *Server) ObserveCalls(snapshot e5.Snapshot) {
 		if call.Direction != "incoming" || (call.State != "ringing-in" && call.State != "waiting") || call.Card == nil {
 			continue
 		}
+		if slot, declined := s.declinedIncoming[call.ID]; declined && slot == *call.Card {
+			continue
+		}
 		for _, account := range s.Config.Accounts {
 			r, ok := s.bindings[account.Username]
 			if !ok || !account.Enabled || !account.Incoming || account.SIM != *call.Card || time.Now().After(r.Expires) || s.extensionBusy(account.Username) {
 				continue
 			}
-			ctx, cancel := context.WithCancel(s.ctx)
-			d = &dialog{id: randomID() + "@e5", cellID: call.ID, endpoint: r.Endpoint, transport: r.Transport, username: account.Username, sim: account.SIM, incoming: true, localTag: randomID(), target: r.Contact, ctx: ctx, cancel: cancel, localSeq: 1, seenCell: true, event: 101}
-			if d.target == "" {
-				d.target = fmt.Sprintf("sip:%s@%s", r.Username, r.Endpoint)
-			}
-			s.call = d
-			s.signalLocked()
-			s.workers.Add(1)
-			go func() { defer s.workers.Done(); s.offerIncoming(d, call.Number) }()
-			s.expireDialog(d, 60*time.Second)
+			s.startIncomingLocked(account, r, call)
 			return
 		}
 	}
 }
+func (s *Server) startIncomingLocked(account config.Account, registration Registration, call e5.Call) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	incoming := &dialog{id: randomID() + "@e5", cellID: call.ID, endpoint: registration.Endpoint, transport: registration.Transport, username: account.Username, sim: account.SIM, incoming: true, localTag: randomID(), target: registration.Contact, ctx: ctx, cancel: cancel, localSeq: 1, seenCell: true, event: 101}
+	if incoming.target == "" {
+		incoming.target = fmt.Sprintf("sip:%s@%s", registration.Username, registration.Endpoint)
+	}
+	s.call = incoming
+	s.signalLocked()
+	s.workers.Add(1)
+	go func() { defer s.workers.Done(); s.offerIncoming(incoming, call.Number) }()
+	s.expireDialog(incoming, 60*time.Second)
+}
+func (s *Server) registeredIncomingLocked(registration Registration) {
+	account, ok := s.account(registration.Username)
+	if !ok || !account.Incoming || s.Calls == nil || s.Media == nil || !s.lastSnapshot.ObserverReady || s.Media.Ready() != nil {
+		return
+	}
+	for _, call := range s.lastSnapshot.Calls {
+		if call.Direction != "incoming" || (call.State != "ringing-in" && call.State != "waiting") || call.Card == nil || *call.Card != account.SIM {
+			continue
+		}
+		if slot, declined := s.declinedIncoming[call.ID]; declined && slot == *call.Card {
+			continue
+		}
+		incoming := s.call
+		if incoming == nil {
+			if s.extensionBusy(account.Username) {
+				return
+			}
+			s.startIncomingLocked(account, registration, call)
+			return
+		}
+		if incoming.local != nil || !incoming.incoming || incoming.closed || incoming.answered || incoming.starting || incoming.active || incoming.cellID != call.ID || incoming.username != registration.Username || incoming.sim != account.SIM {
+			return
+		}
+		if incoming.endpoint == registration.Endpoint && incoming.transport == registration.Transport {
+			return
+		}
+		if incoming.invite != nil {
+			previous := &dialog{id: incoming.id, endpoint: incoming.endpoint, transport: incoming.transport, incoming: true, closed: true, invite: incoming.invite, localTag: incoming.localTag, remoteTag: incoming.remoteTag, target: incoming.target, localSeq: incoming.localSeq, routes: incoming.routes}
+			s.ended[previous.id] = endedDialog{call: previous, until: time.Now().Add(32 * time.Second)}
+			s.notifyLocked(s.dialogRequest(previous, "CANCEL").Bytes(), previous)
+			incoming.id = randomID() + "@e5"
+			incoming.localTag = randomID()
+			incoming.remoteTag = ""
+			incoming.routes = nil
+			incoming.localSeq = 1
+		}
+		incoming.endpoint = registration.Endpoint
+		incoming.transport = registration.Transport
+		incoming.target = registration.Contact
+		if incoming.target == "" {
+			incoming.target = fmt.Sprintf("sip:%s@%s", registration.Username, registration.Endpoint)
+		}
+		if incoming.invite != nil {
+			invitation := *incoming.invite
+			invitation.Headers = append([]sip.Header{}, invitation.Headers...)
+			invitation.RequestURI = incoming.target
+			invitation.Set("Via", s.via(incoming.transport, randomID()))
+			invitation.Set("From", strings.SplitN(invitation.Get("From"), ";tag=", 2)[0]+";tag="+incoming.localTag)
+			invitation.Set("Call-ID", incoming.id)
+			incoming.invite = &invitation
+			s.notifyLocked(invitation.Bytes(), incoming)
+			go s.repeatInvite(incoming, &invitation)
+		}
+		s.signalLocked()
+		return
+	}
+}
 func (s *Server) offerIncoming(d *dialog, number string) {
-	host, _, _ := net.SplitHostPort(d.endpoint)
+	s.mu.Lock()
+	endpoint := d.endpoint
+	s.mu.Unlock()
+	host, _, _ := net.SplitHostPort(endpoint)
 	stream, err := s.Media.Reserve(d.ctx, d.sim, net.ParseIP(host))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -715,9 +806,9 @@ func (s *Server) offerIncoming(d *dialog, number string) {
 	m.Add("Content-Type", "application/sdp")
 	d.invite = m
 	s.notifyLocked(m.Bytes(), d)
-	go s.repeatInvite(d)
+	go s.repeatInvite(d, m)
 }
-func (s *Server) repeatInvite(d *dialog) {
+func (s *Server) repeatInvite(d *dialog, invitation *sip.Message) {
 	delay := 500 * time.Millisecond
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -728,7 +819,7 @@ func (s *Server) repeatInvite(d *dialog) {
 		case <-timer.C:
 		}
 		s.mu.Lock()
-		if d.closed || d.answered || d.remoteTag != "" {
+		if d.closed || d.answered || d.remoteTag != "" || d.invite != invitation {
 			s.mu.Unlock()
 			return
 		}
@@ -788,6 +879,13 @@ func (s *Server) handleResponse(m *sip.Message, endpoint, transport string) {
 		ack := s.dialogRequest(d, "ACK")
 		ack.Set("Via", d.invite.Get("Via"))
 		s.notifyLocked(ack.Bytes(), d)
+		if (m.Status == 486 || m.Status == 603) && !d.answered && d.cellID != "" {
+			d.rejected = true
+			if s.declinedIncoming == nil {
+				s.declinedIncoming = make(map[string]int)
+			}
+			s.declinedIncoming[d.cellID] = d.sim
+		}
 		s.endLocked(d, true)
 		return
 	}

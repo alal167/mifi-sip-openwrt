@@ -71,6 +71,7 @@ type Server struct {
 	localError              string
 	finished                map[string]cached
 	ended                   map[string]endedDialog
+	declinedIncoming        map[string]int
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	queue                   *InboxQueue
@@ -282,6 +283,7 @@ func (s *Server) Handle(raw []byte, endpoint, transport string) []byte {
 		} else {
 			s.rebindSMSLocked(user, endpoint, transport)
 			s.bindings[user] = Registration{Username: user, Endpoint: endpoint, Transport: transport, Expires: now.Add(time.Duration(ttl) * time.Second), SIM: a.SIM, Contact: addressURI(contact)}
+			s.registeredIncomingLocked(s.bindings[user])
 		}
 		s.flushSMSLocked()
 		select {
