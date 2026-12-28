@@ -8,11 +8,25 @@ let reading = false;
 let dismissed = false;
 
 function show(page) {
-    for (const name of ['home', 'confirm', 'pair']) el(name).hidden = name !== page;
+    for (const name of ['home', 'confirm', 'pair', 'network-page', 'wifi-page']) el(name).hidden = name !== page;
 }
 
 function render(state) {
     const ready = state?.running && state.idle;
+    const info = state?.info;
+    const homeMode = info?.network === 'home';
+    const mode = homeMode ? '居家' : info?.network === 'portable' ? '随身' : info?.switching ? '切换中' : '未确认';
+    el('network').hidden = !info;
+    el('network').textContent = `网络模式 · ${mode}`;
+    el('network-state').textContent = mode;
+    el('network-target').textContent = info?.listen || '';
+    el('network-note').textContent = info?.switching ? '正在切换，请勿关机' : feedback || info?.message || '';
+    el('switch').hidden = !homeMode;
+    el('switch').disabled = !ready || !!state?.cooldown;
+    for (const name of ['choose', 'manual']) {
+        el(name).hidden = homeMode;
+        el(name).disabled = !ready || info?.network !== 'portable' || !!state?.cooldown;
+    }
     el('state').textContent = !state || state.error ? '状态未知' : !state.running ? '未运行' :
         state.idle ? '运行中' : '通话中或未就绪';
     const slots = [0, 1].map(slot => `Slot ${slot} ${state?.online?.[slot] ? '已注册' : '未注册'}`);
@@ -26,9 +40,12 @@ function render(state) {
 }
 
 async function refresh() {
-    if (reading || busy || action || document.hidden) return;
+    if (reading || busy || (action && action !== 'network') || document.hidden) return;
     reading = true;
-    try { render(await e5.api('/status')); }
+    try {
+        const state = await e5.api('/status');
+        if (!busy) render(state);
+    }
     catch { render(null); }
     finally { reading = false; }
 }
@@ -94,8 +111,133 @@ async function submit() {
     } catch { home('请求未确认，请在 LuCI 检查'); }
 }
 
+let selected = null, typed = '', caps = false, symbols = false, revealed = false;
+let feedback = '', restoring = false;
+function lock(value) {
+    busy = value;
+    for (const name of ['manual', 'choose', 'switch', 'network-back']) el(name).disabled = value;
+}
+function resetList() {
+    feedback = '';
+    restoring = false;
+    el('switch').textContent = '恢复热点';
+    el('networks').replaceChildren();
+}
+el('network').onclick = () => {
+    action = 'network';
+    resetList();
+    show('network-page');
+    refresh();
+};
+el('network-back').onclick = () => {
+    resetList();
+    home('');
+};
+function renderInput() {
+    const naming = selected === null;
+    el('wifi-title').textContent = naming ? '网络名称' : 'Wi-Fi 密码';
+    el('wifi-name').textContent = naming ? '输入 Wi-Fi 名称' : selected;
+    el('count').textContent = typed.length + (naming ? ' / 32' : ' / 63 · 至少 8 位');
+    el('typed').textContent = naming || revealed ? typed : '•'.repeat(typed.length);
+    el('typed').scrollLeft = el('typed').scrollWidth;
+    el('show').hidden = naming;
+    el('show').textContent = revealed ? '隐藏' : '显示';
+    el('join').textContent = naming ? '下一步' : '确认连接';
+    el('join').disabled = typed.length < (selected === null ? 1 : 8);
+}
+function appendKey(key) {
+    if (typed.length < (selected === null ? 32 : 63)) typed += key;
+    renderInput();
+}
+function keyboard() {
+    const letters = '1234567890qwertyuiopasdfghjkl-zxcvbnm_@.';
+    const chars = symbols ? '!@#$%^&*()_+-=[]{}|;:\'",.<>/?`~\\' : caps ? letters.toUpperCase() : letters;
+    el('keys').replaceChildren();
+    el('shift').textContent = caps ? '小写' : '大写';
+    el('symbols').textContent = symbols ? '字母' : '符号';
+    for (const key of chars) {
+        const button = document.createElement('button');
+        button.textContent = key;
+        button.onclick = () => appendKey(key);
+        el('keys').appendChild(button);
+    }
+}
+function enterWifi(ssid) {
+    selected = ssid;
+    typed = '';
+    caps = symbols = revealed = restoring = false;
+    el('switch').textContent = '恢复热点';
+    el('network-page').hidden = true;
+    el('wifi-page').hidden = false;
+    keyboard();
+    renderInput();
+}
+function closeWifi() {
+    selected = null;
+    typed = '';
+    revealed = false;
+    el('typed').textContent = '';
+    el('wifi-name').textContent = '';
+    el('wifi-page').hidden = true;
+    el('network-page').hidden = false;
+}
+el('shift').onclick = () => { caps = !caps; symbols = false; keyboard(); };
+el('symbols').onclick = () => { symbols = !symbols; keyboard(); };
+el('show').onclick = () => { revealed = !revealed; renderInput(); };
+el('erase').onclick = () => { typed = typed.slice(0,-1); renderInput(); };
+el('blank').onclick = () => appendKey(' ');
+el('wifi-back').onclick = closeWifi;
+el('manual').onclick = () => enterWifi(null);
+el('choose').onclick = async () => {
+    resetList();
+    lock(true);
+    el('network-note').textContent = '正在扫描附近网络…';
+    try {
+        const data = await e5.api('/scan', {body:{}});
+        const names = new Set();
+        for (const row of data.rows.sort((first,second) => second.signal - first.signal)) {
+            if (!row.supported || names.has(row.ssid)) continue;
+            names.add(row.ssid);
+            const button = document.createElement('button');
+            button.textContent = row.ssid + ' · ' + row.signal + ' dBm';
+            button.onclick = () => enterWifi(row.ssid);
+            el('networks').appendChild(button);
+        }
+        feedback = names.size ? '选择 Wi-Fi 后输入密码' : '未发现兼容网络，可手动输入';
+    } catch { feedback = '扫描失败，可手动输入'; }
+    finally { lock(false); el('network-note').textContent = feedback; }
+};
+async function changeNetwork(body) {
+    resetList();
+    lock(true);
+    el('network-note').textContent = '检查通话状态…';
+    try {
+        const result = await e5.api('/network', {body:{confirm:true,...body}});
+        if (!result.ok) throw new Error();
+        el('network-note').textContent = '正在切换，请勿关机';
+    } catch { feedback = '切换未确认，请核对网络和通话状态'; el('network-note').textContent = feedback; }
+    finally { lock(false); refresh(); }
+}
+el('switch').onclick = () => {
+    if (el('switch').disabled) return;
+    if (restoring) return changeNetwork({target:'portable'});
+    restoring = true;
+    el('switch').textContent = '确认恢复热点';
+};
+el('join').onclick = () => {
+    if (el('join').disabled) return;
+    if (selected === null) return enterWifi(typed);
+    const body = {target:'home', ssid:selected, password:typed};
+    closeWifi();
+    return changeNetwork(body);
+};
 function back() {
     if (!action) return false;
+    if (action === 'network') {
+        if (!el('wifi-page').hidden) closeWifi();
+        else if (!busy) el('network-back').onclick();
+        return true;
+    }
     dismissed = true;
     if (deadline) revoke();
     else if (!busy) home('');

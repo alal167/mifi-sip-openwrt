@@ -3,7 +3,7 @@
   "api_version": 2,
   "version": "0.1.0",
   "name": {"zh": "SIP 蜂窝网关", "en": "SIP Gateway"},
-  "description": {"zh": "状态、扫码绑定与重启", "en": "Status, pairing and restart"},
+  "description": {"zh": "状态、扫码、重启与网络模式", "en": "Status, pairing, restart and network modes"},
   "entry": "index.html",
   "order": 22,
   "notifications": false

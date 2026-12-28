@@ -14,6 +14,18 @@ button:disabled{opacity:.45} #done,#yes{background:#84edd1;color:#072b28}
 section{background:#132436;border-radius:12px;padding:10px;line-height:1.8}
 small{color:#ffdc9b;min-height:18px}
 img{margin:auto;width:min(90vw,calc(100vh - 110px));image-rendering:pixelated}
+#networks{display:grid;gap:5px;max-height:36vh;overflow:auto}
+#networks button{text-align:left;overflow-wrap:anywhere;min-height:38px;padding:6px 10px}
+#network-target,#wifi-name{overflow-wrap:anywhere;white-space:pre-wrap}
+#wifi-page{padding:5px;gap:6px}#wifi-page header{padding:0 6px}
+#wifi-name{max-height:3em;overflow:auto}
+#typed{padding:7px 10px;background:#132436;border-radius:9px;white-space:pre;overflow:auto;text-align:left;min-height:36px;font:17px monospace}
+#keys{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:3px}
+#keys button{border-radius:6px;min-height:clamp(30px,9vh,42px);padding:0;font:17px monospace}
+#wifi-page nav{gap:3px}#wifi-page nav button{font-size:13px;padding:2px;min-height:34px}
+#join,#choose{background:#84edd1;color:#072b28;font-weight:700}
+@media(max-height:360px){#wifi-page{gap:3px}#wifi-page button{min-height:30px}#network-page{gap:4px}#networks{max-height:28vh}}
+footer{display:flex;gap:6px}
 </style>
 <main id="home">
   <header><b>SIP 蜂窝网关</b><span id="state">读取中</span></header>
@@ -24,6 +36,7 @@ img{margin:auto;width:min(90vw,calc(100vh - 110px));image-rendering:pixelated}
     <button id="dual" disabled>双槽绑定<br>默认 0</button>
   </nav>
   <nav><button id="restart" disabled>重启网关</button></nav>
+  <nav><button id="network" hidden>网络模式</button></nav>
   <small id="note" role="status"></small>
 </main>
 <main id="confirm" hidden>
@@ -34,6 +47,24 @@ img{margin:auto;width:min(90vw,calc(100vh - 110px));image-rendering:pixelated}
   <header><b>Linphone 扫码</b><span id="time"></span></header>
   <img id="qr" alt="临时配置码">
   <nav><button id="done">完成并撤码</button></nav>
+</main>
+<main id="network-page" hidden>
+ <header><b>网络模式</b><span id="network-state"></span></header>
+ <strong id="network-target"></strong>
+ <nav><button id="choose">扫描 Wi-Fi</button><button id="manual">手动输入</button></nav>
+ <div id="networks"></div>
+ <small id="network-warning">仅连接可信 WPA2 个人网络<br>切换会断开热点和 SIP，重启恢复热点</small>
+ <strong id="network-note" role="status"></strong>
+ <footer><button id="network-back">返回</button><button id="switch" hidden>恢复热点</button></footer>
+</main>
+<main id="wifi-page" hidden>
+ <header><b id="wifi-title"></b><small id="count"></small></header>
+ <strong id="wifi-name"></strong>
+ <div id="typed"></div>
+ <div id="keys"></div>
+ <nav><button id="shift">大写</button><button id="symbols">符号</button><button id="blank">空格</button><button id="show">显示</button><button id="erase">退格</button></nav>
+ <small>连接会断开当前网络，不保存密码</small>
+ <footer><button id="wifi-back">取消</button><button id="join">确认连接</button></footer>
 </main>
 <script src="/sdk/e5.js"></script>
 <script src="screen.js"></script>
