@@ -10,8 +10,28 @@ from unittest.mock import patch
 from tools import e5_yak as yak
 
 
+class RouteTests(unittest.TestCase):
+    @patch('tools.e5_yak.subprocess.check_output')
+    def test_source_requires_matching_lease_config_and_route(self, query):
+        with tempfile.TemporaryDirectory() as directory, patch.object(yak, 'LEASE', Path(directory) / 'lease'), \
+                patch.object(yak, 'CONFIG', Path(directory) / 'config'):
+            self.assertIsNone(yak.wifi_source())
+            yak.LEASE.write_text('{"ip":"192.0.2.8"}')
+            yak.CONFIG.write_text('{"advertise_ip":"192.0.2.9"}')
+            self.assertIsNone(yak.wifi_source())
+            query.assert_not_called()
+            yak.CONFIG.write_text('{"advertise_ip":"192.0.2.8"}')
+            query.return_value = 'default dev wlan1'
+            self.assertIsNone(yak.wifi_source())
+            query.return_value = 'default via 192.0.2.1 dev wlan0'
+            self.assertEqual(yak.wifi_source(), '192.0.2.8')
+
+
 class YakTests(unittest.TestCase):
     def setUp(self):
+        source = patch.object(yak, 'wifi_source', return_value=None)
+        self.source = source.start()
+        self.addCleanup(source.stop)
         self.token = secrets.token_hex(32)
         self.watcher = yak.Watcher('fixture', 1)
         self.call = dict(id='local-id', card=1, direction='incoming', state='ringing-in', number='fixture-number')
@@ -107,6 +127,23 @@ class YakTests(unittest.TestCase):
                 patch.object(yak.time, 'sleep'), patch.object(yak, 'send', return_value=503) as send:
             self.watcher.update()
             send.assert_called_once()
+
+    def test_wifi_fallback_keeps_event_id(self):
+        self.source.return_value = '192.0.2.8'
+        calls = self.exercise([{'a'}] * 4, [503, 200], [True] * 3)
+        self.assertEqual(calls[0].args[:2], calls[1].args[:2])
+        self.assertEqual(calls[0].args[2][:2], ['--interface', '192.0.2.8'])
+        self.assertEqual(calls[1].args[2], [])
+
+    @patch('tools.e5_yak.subprocess.check_output')
+    def test_optional_dns_filters_fake_ip(self, query):
+        yak.wifi_options('192.0.2.8', False)
+        query.assert_not_called()
+        query.return_value = b'{"Answer":[{"type":1,"data":"198.18.0.1"}]}'
+        with self.assertRaises(ValueError):
+            yak.wifi_options('192.0.2.8', True)
+        query.return_value = b'{"Answer":[{"type":1,"data":"1.1.1.1"}]}'
+        self.assertIn('push.yakteam.com:443:1.1.1.1', yak.wifi_options('192.0.2.8', True))
 
     def test_client_error_not_retried(self):
         with patch('sys.stderr') as log:

@@ -1,6 +1,7 @@
 """Optional Yak notification helper for the E5 published voice snapshot."""
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -16,6 +17,7 @@ VOICE = Path('/run/e5-voice-audio/status.json')
 CONFIG = Path('/etc/e5-sip/config.json')
 TOKEN = Path('/etc/e5-sip/yak.token')
 URL = 'https://push.yakteam.com/v1/notify'
+LEASE = Path('/tmp/e5-sip-mode/lease.json')
 
 
 def read_token(path):
@@ -45,11 +47,42 @@ def enabled(config, username, slot):
         and account['sim'] == slot for account in config['accounts'])
 
 
-def send(token, call_id):
+def wifi_source():
+    try:
+        lease = json.loads(LEASE.read_bytes())
+        address = str(ipaddress.IPv4Address(lease['ip']))
+        if json.loads(CONFIG.read_bytes()).get('advertise_ip') != address:
+            return None
+        route = subprocess.check_output(['ip', '-4', 'route', 'show', 'table', '509', 'default'],
+                                        text=True, timeout=1, stderr=subprocess.DEVNULL)
+        if re.search(r'\bdev wlan0\b', route):
+            return address
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def wifi_options(address, doh):
+    options = ['--interface', address, '--noproxy', '*']
+    if not doh:
+        return options
+    raw = subprocess.check_output(['curl', '-q', '-fsS', *options, '--max-time', '3',
+                                   '--max-filesize', '16384', '--resolve', 'dns.alidns.com:443:223.5.5.5',
+                                   'https://dns.alidns.com/resolve?name=push.yakteam.com&type=A'],
+                                  timeout=4, stderr=subprocess.DEVNULL)
+    for answer in json.loads(raw).get('Answer', []):
+        if answer.get('type') == 1:
+            ip = ipaddress.IPv4Address(answer['data'])
+            if ip.is_global and not ip.is_multicast:
+                return options + ['--resolve', 'push.yakteam.com:443:' + str(ip)]
+    raise ValueError('no public address')
+
+
+def send(token, call_id, options=()):
     body = json.dumps(dict(token=token, type='voip', call_id=call_id,
                            caller_uri='sip:anonymous@anonymous.invalid', caller_name='E5 来电')).encode()
     try:
-        result = subprocess.run(['curl', '-q', '-s', '--connect-timeout', '4', '--max-time', '6',
+        result = subprocess.run(['curl', '-q', '-s', *options, '--connect-timeout', '4', '--max-time', '6',
                                  '-H', 'Content-Type: application/json', '--data-binary', '@-',
                                  '-o', '/dev/null', '-w', '%{http_code}', URL],
                                 input=body, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
@@ -61,7 +94,8 @@ def send(token, call_id):
 
 
 class Watcher:
-    def __init__(self, username, slot):
+    def __init__(self, username, slot, doh=False):
+        self.doh = doh
         self.username = username
         self.slot = slot
         self.seen = set()
@@ -85,12 +119,20 @@ class Watcher:
                 continue
             self.seen.add(key)
             call_id = secrets.token_hex(16)
-            status = send(token, call_id)
+            address = wifi_source()
+            try:
+                options = wifi_options(address, self.doh) if address else []
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+                status = 0
+            else:
+                if address and (key not in (self.current() or set()) or not self.allowed()):
+                    continue
+                status = send(token, call_id, options)
             if not status or 500 <= status < 600:
                 time.sleep(0.6)
                 if key not in (self.current() or set()) or not self.allowed() or read_token(TOKEN) != token:
                     continue
-                status = send(token, call_id)
+                status = send(token, call_id, [])
             if not 200 <= status < 300:
                 print('Yak notification failed:', status or 'transport', file=sys.stderr)
 
@@ -101,8 +143,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--account', required=True)
     parser.add_argument('--slot', type=int, choices=(0, 1), required=True)
+    parser.add_argument('--wifi-alidns', action='store_true', help='Resolve the Yak host via AliDNS HTTPS on home Wi-Fi')
     args = parser.parse_args()
-    watcher = Watcher(args.account, args.slot)
+    watcher = Watcher(args.account, args.slot, args.wifi_alidns)
     with Path('/run/e5-sip/yak.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         read_token(TOKEN)
